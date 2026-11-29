@@ -1,0 +1,115 @@
+name: Build Hermes Desktop Light (Linux x64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: 'Stable NousResearch/hermes-agent tag (vX.Y.Z)'
+        required: true
+        type: string
+        default: v0.23.5
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate upstream tag
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          if [[ ! "$UPSTREAM_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo 'Enter a stable upstream tag such as v0.23.5.' >&2
+            exit 1
+          fi
+
+      - name: Check out upstream release
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: NousResearch/hermes-agent
+          ref: refs/tags/${{ inputs.upstream_tag }}
+          path: src
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Set up bootstrap Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential rustc cmake file xz-utils zstd \
+            libatomic1 libx11-dev libxi-dev libxkbcommon0 \
+            libgtk-3-0 libnss3 libgbm1 libasound2
+
+      - name: Build Light AppImage
+        working-directory: src
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          # The stable builder uses the upstream annotated RC tag's timestamp.
+          # Select a claim that peels to exactly this release's source commit.
+          commit=$(git rev-parse HEAD)
+          refs=$(git for-each-ref --sort=-version:refname \
+            --format='%(refname:short) %(objecttype) %(objectname) %(*objectname)' \
+            "refs/tags/rc.*-$UPSTREAM_TAG")
+          while read -r tag kind object target; do
+            if [[ "$kind" == tag && "$target" == "$commit" ]]; then
+              export RELEASE_CLAIM_TAG="$tag" RELEASE_CLAIM_OBJECT="$object"
+              echo "Using upstream release claim $tag ($object)"
+              break
+            fi
+          done <<< "$refs"
+          python scripts/bundles/desktop.py "--tag=$UPSTREAM_TAG" --variant=light
+
+      - name: Verify and stage AppImage
+        working-directory: src
+        env:
+          UPSTREAM_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          shopt -s nullglob
+          images=(apps/desktop/release/*.AppImage)
+          if (( ${#images[@]} != 1 )); then
+            echo "Expected one AppImage, found ${#images[@]}." >&2
+            exit 1
+          fi
+          python - "${images[0]}" <<'PY'
+          import sys
+          from pathlib import Path
+
+          with Path(sys.argv[1]).open('rb') as image:
+              header = image.read(20)
+          if (header[:6] != b'\x7fELF\x02\x01' or header[8:11] != b'AI\x02'
+                  or header[18:20] != b'\x3e\x00'):
+              raise SystemExit('Expected an x86-64 type-2 AppImage.')
+          PY
+          out="$RUNNER_TEMP/hermes-light-linux"
+          name=$(basename "${images[0]}")
+          install -Dm755 "${images[0]}" "$out/$name"
+          commit=$(git rev-parse HEAD)
+          (
+            cd "$out"
+            sha256sum -- "$name" > SHA256SUMS
+            printf 'Source: NousResearch/hermes-agent\nTag: %s\nCommit: %s\nTarget: Linux x64; Light; unsigned\n' \
+              "$UPSTREAM_TAG" "$commit" > build-info.txt
+          )
+
+      - name: Upload Linux AppImage
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hermes-desktop-light-${{ inputs.upstream_tag }}-linux-x64
+          path: ${{ runner.temp }}/hermes-light-linux/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
