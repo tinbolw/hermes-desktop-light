@@ -9,6 +9,12 @@ on:
         type: string
         default: v0.23.5
 
+  workflow_call:
+    inputs:
+      upstream_tag:
+        required: true
+        type: string
+
 permissions:
   contents: read
 
@@ -112,4 +118,5 @@ jobs:
           path: ${{ runner.temp }}/hermes-light-linux/
           if-no-files-found: error
           compression-level: 0
+          overwrite: true
           retention-days: 14

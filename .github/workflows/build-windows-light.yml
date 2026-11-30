@@ -14,6 +14,15 @@ on:
         type: boolean
         default: false
 
+  workflow_call:
+    inputs:
+      upstream_tag:
+        required: true
+        type: string
+      sign:
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
@@ -100,6 +109,7 @@ jobs:
           path: ${{ runner.temp }}/hermes-light/
           if-no-files-found: error
           compression-level: 0
+          overwrite: true
           retention-days: 14
 
   sign:

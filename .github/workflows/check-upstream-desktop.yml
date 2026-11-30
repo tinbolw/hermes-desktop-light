@@ -1,4 +1,4 @@
-name: Check official Hermes Desktop release
+name: Check and publish Hermes Desktop Light
 
 on:
   schedule:
@@ -6,19 +6,22 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Check and report without opening an issue'
+        description: 'Check only; do not build, sign, or publish'
         type: boolean
         default: true
 
 permissions:
-  issues: write
+  contents: read
 
 concurrency:
-  group: hermes-desktop-release-check
+  group: hermes-desktop-light-release
   cancel-in-progress: false
 
 jobs:
   check:
+    if: github.ref == 'refs/heads/main'
+    outputs:
+      tag: ${{ steps.detect.outputs.tag }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     env:
@@ -26,7 +29,8 @@ jobs:
       BASELINE_TAG: ${{ vars.HERMES_LIGHT_BASELINE || 'v0.23.5' }}
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     steps:
-      - name: Check stable channel and notify once per newer tag
+      - name: Detect a stable Desktop tag without a published Light release
+        id: detect
         shell: bash
         run: |
           python3 - <<'PY'
@@ -52,7 +56,7 @@ jobs:
                   raise ValueError(f'Unexpected stable tag: {tag!r}')
               return tuple(map(int, match.groups()))
 
-          def fetch(url, *, authenticated=False, payload=None):
+          def fetch(url, *, authenticated=False):
               headers = {'User-Agent': 'hermes-desktop-light-release-check', 'Cache-Control': 'no-cache'}
               if authenticated:
                   headers.update({
@@ -60,19 +64,15 @@ jobs:
                       'Accept': 'application/vnd.github+json',
                       'X-GitHub-Api-Version': '2022-11-28',
                   })
-              if payload is not None:
-                  headers['Content-Type'] = 'application/json'
-              data = None if payload is None else json.dumps(payload).encode()
-              # Never retry POST automatically: the issue may already have been created.
-              for attempt in range(3 if payload is None else 1):
+              for attempt in range(3):
                   try:
-                      with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=15) as response:
+                      with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as response:
                           return response.read()
                   except urllib.error.HTTPError as error:
-                      if payload is not None or error.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                      if error.code not in (429, 500, 502, 503, 504) or attempt == 2:
                           raise
                   except (urllib.error.URLError, TimeoutError):
-                      if payload is not None or attempt == 2:
+                      if attempt == 2:
                           raise
                   time.sleep(2 ** attempt)
 
@@ -102,42 +102,197 @@ jobs:
                   f'- Hermes Light baseline: **{baseline}**')
 
           if version(tag) <= baseline_version:
-              summary('No Desktop update newer than the baseline. No issue opened.')
+              summary('No Desktop update newer than the baseline.')
               raise SystemExit(0)
           release = json.loads(fetch(f'{api}/repos/{upstream}/releases/tags/{tag}'))
           if release.get('tag_name') != tag or release.get('draft') or release.get('prerelease'):
               raise ValueError(f'{tag} is not a public stable release.')
 
-          title = f'Upstream Hermes Desktop {tag} is available'
-          marker = f'<!-- hermes-desktop-release:{tag} -->'
+          try:
+              existing = json.loads(fetch(f'{api}/repos/{repo}/releases/tags/{tag}', authenticated=True))
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+          else:
+              if not existing['draft']:
+                  summary(f'Light release {tag} is already published.')
+                  raise SystemExit(0)
+
           if os.environ['DRY_RUN'] == 'true':
-              summary(f'Dry run: would open `{title}` if it does not already exist.')
+              summary(f'Dry run: would build and publish Light {tag}.')
               raise SystemExit(0)
 
-          page = 1
-          while True:
-              issues = json.loads(fetch(f'{api}/repos/{repo}/issues?state=all&per_page=100&page={page}', authenticated=True))
-              for issue in issues:
-                  if 'pull_request' not in issue and (issue['title'] == title or marker in (issue.get('body') or '')):
-                      summary(f'Already reported in issue #{issue["number"]}.')
-                      raise SystemExit(0)
-              if len(issues) < 100:
-                  break
-              page += 1
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'tag={tag}', file=output)
+          summary(f'Queued Windows and Linux Light builds for {tag}.')
+          PY
 
-          base = f'https://github.com/{repo}/actions/workflows'
-          body = (
-              f'{marker}\n'
-              f'The [official Windows Desktop stable feed]({feed}) now points to '
-              f'[{tag}](https://github.com/{upstream}/releases/tag/{tag}).\n\n'
-              f'- [ ] Run the [Windows Light workflow]({base}/build-windows-light.yml) on `main` with `{tag}` and **Sign** checked.\n'
-              f'- [ ] Run the [Linux Light workflow]({base}/build-linux-light.yml) on `main` with `{tag}`.\n'
-              '- [ ] Verify the new artifacts and test the upgrade.\n\n'
-              'This issue is a notification. The release check does not build or sign anything.\n'
-          )
-          issue = json.loads(fetch(f'{api}/repos/{repo}/issues', authenticated=True, payload={'title': title, 'body': body}))
-          saved = json.loads(fetch(f'{api}/repos/{repo}/issues/{issue["number"]}', authenticated=True))
-          if saved.get('title') != title or marker not in (saved.get('body') or ''):
-              raise RuntimeError('Could not verify the issue after creating it.')
-          summary(f'Opened issue #{saved["number"]}.')
+  windows:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    uses: ./.github/workflows/build-windows-light.yml
+    with:
+      upstream_tag: ${{ needs.check.outputs.tag }}
+      sign: true
+
+  linux:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    uses: ./.github/workflows/build-linux-light.yml
+    with:
+      upstream_tag: ${{ needs.check.outputs.tag }}
+
+  publish:
+    needs: [check, windows, linux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Download signed Windows MSIX
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hermes-desktop-light-${{ needs.check.outputs.tag }}-windows-x64-signed
+          path: signed-windows
+
+      - name: Download Linux AppImage
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: hermes-desktop-light-${{ needs.check.outputs.tag }}-linux-x64
+          path: linux
+
+      - name: Validate artifacts and stage release files
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          from zipfile import ZipFile
+
+          def one(directory, extension):
+              files = list(Path(directory).glob(f'*{extension}'))
+              if len(files) != 1 or not files[0].is_file():
+                  raise ValueError(f'Expected exactly one {extension} in {directory}')
+              return files[0]
+
+          def digest(path):
+              with path.open('rb') as file:
+                  return hashlib.file_digest(file, 'sha256').hexdigest()
+
+          def check_digest(path, line):
+              expected = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](.+)', line)
+              if not expected or expected[2] != path.name or expected[1].lower() != digest(path):
+                  raise ValueError(f'Checksum mismatch for {path}')
+              return expected[1].lower()
+
+          def provenance(path, tag):
+              text = path.read_text(encoding='utf-8-sig')
+              if f'Tag: {tag}' not in text.splitlines():
+                  raise ValueError(f'Upstream tag mismatch in {path}')
+              commit = re.findall(r'^Commit: ([0-9a-f]{40})$', text, re.MULTILINE)
+              if len(commit) != 1:
+                  raise ValueError(f'Expected one source commit in {path}')
+              return commit[0]
+
+          tag = os.environ['RELEASE_TAG']
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+              raise ValueError(f'Unexpected release tag: {tag!r}')
+          windows = one('signed-windows', '.msix')
+          linux = one('linux', '.AppImage')
+          windows_commit = provenance(Path('signed-windows/unsigned-build-info.txt'), tag)
+          if provenance(Path('linux/build-info.txt'), tag) != windows_commit:
+              raise ValueError('The two builds used different upstream commits.')
+          with ZipFile(windows) as package:
+              if package.getinfo('AppxSignature.p7x').file_size == 0:
+                  raise ValueError('Windows signature entry is empty.')
+          signed = Path('signed-windows/signed-build-info.txt').read_text(encoding='utf-8-sig')
+          signed_hashes = [line.removeprefix('SHA256: ') for line in signed.splitlines() if line.startswith('SHA256: ')]
+          if len(signed_hashes) != 1:
+              raise ValueError('Expected exactly one signed package checksum.')
+          payloads = [
+              (windows, f'HermesLight-{tag}-windows-x64.msix', check_digest(windows, signed_hashes[0])),
+              (linux, f'HermesLight-{tag}-linux-x64.AppImage', check_digest(linux, Path('linux/SHA256SUMS').read_text().strip())),
+          ]
+          out = Path('release-assets')
+          out.mkdir()
+          for path, name, _ in payloads:
+              shutil.copyfile(path, out / name)
+          (out / 'SHA256SUMS').write_text(''.join(f'{sha}  {name}\n' for _, name, sha in payloads))
+          (out / 'build-info.txt').write_text(f'Source: NousResearch/hermes-agent\nTag: {tag}\nCommit: {windows_commit}\n')
+          PY
+
+      - name: Upload to draft, verify assets, and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          tag = os.environ['RELEASE_TAG']
+          marker = '<!-- hermes-light-ci-release -->'
+          endpoint = f'repos/{repo}/releases'
+
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], text=True)
+
+          def pages(path):
+              return [item for page in json.loads(gh('api', '--paginate', '--slurp', path)) for item in page]
+
+          matches = [item for item in pages(f'{endpoint}?per_page=100') if item['tag_name'] == tag]
+          if len(matches) > 1:
+              raise RuntimeError(f'Multiple releases found for {tag}.')
+          if matches and not matches[0]['draft']:
+              print(f'{tag} is already published; leaving it unchanged.')
+              raise SystemExit(0)
+          if matches and marker not in (matches[0].get('body') or ''):
+              raise RuntimeError(f'Refusing to modify an existing draft not created by this workflow: {tag}')
+          if not matches:
+              notes = (
+                  f'{marker}\n'
+                  f'Unofficial remote-only Light builds from [Hermes Agent {tag}](https://github.com/NousResearch/hermes-agent/releases/tag/{tag}).\n\n'
+                  'The Windows MSIX is signed with this repo’s configured certificate, not Nous Research’s. '
+                  'Only install it if you independently trust that certificate. On Linux, make the AppImage executable. '
+                  'Use `SHA256SUMS` to verify the package downloads.\n'
+              )
+              gh('release', 'create', tag, '--repo', repo, '--draft', '--target', os.environ['GITHUB_SHA'],
+                 '--title', f'Hermes Desktop Light {tag}', '--notes', notes)
+              matches = [item for item in pages(f'{endpoint}?per_page=100') if item['tag_name'] == tag]
+              if len(matches) != 1 or not matches[0]['draft'] or marker not in (matches[0].get('body') or ''):
+                  raise RuntimeError('Could not verify the new draft release.')
+          release_id = matches[0]['id']
+          files = sorted(Path('release-assets').iterdir())
+          if len(files) != 4:
+              raise RuntimeError('Expected four staged release files.')
+          gh('release', 'upload', tag, *(str(path) for path in files), '--repo', repo, '--clobber')
+
+          expected = {}
+          for path in files:
+              with path.open('rb') as file:
+                  expected[path.name] = ('sha256:' + hashlib.file_digest(file, 'sha256').hexdigest(), path.stat().st_size)
+          def verify_assets():
+              assets = pages(f'{endpoint}/{release_id}/assets?per_page=100')
+              actual = {asset['name']: (asset.get('digest'), asset['size']) for asset in assets if asset['state'] == 'uploaded'}
+              if len(assets) != len(expected) or actual != expected:
+                  raise RuntimeError('GitHub release assets did not match the staged files.')
+          verify_assets()
+          gh('api', '--method', 'PATCH', f'{endpoint}/{release_id}', '-F', 'draft=false', '-F', 'prerelease=false')
+          published = json.loads(gh('api', f'{endpoint}/{release_id}'))
+          if published['draft'] or published['prerelease'] or published['tag_name'] != tag:
+              raise RuntimeError('Could not verify the published stable release.')
+          verify_assets()
+          print(published['html_url'])
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              print(f'Published [Hermes Desktop Light {tag}]({published["html_url"]}).', file=summary)
           PY
