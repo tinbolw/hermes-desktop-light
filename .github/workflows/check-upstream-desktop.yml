@@ -224,6 +224,7 @@ jobs:
           import os
           from pathlib import Path
           import subprocess
+          from urllib.parse import urlencode
 
           repo = os.environ['GITHUB_REPOSITORY']
           tag = os.environ['RELEASE_TAG']
@@ -231,10 +232,10 @@ jobs:
           endpoint = f'repos/{repo}/releases'
 
           def gh(*args):
-              return subprocess.check_output(['gh', *args], text=True)
+              return subprocess.check_output(['gh', 'api', '-H', 'Accept: application/vnd.github+json', *args], text=True)
 
           def pages(path):
-              return [item for page in json.loads(gh('api', '--paginate', '--slurp', path)) for item in page]
+              return [item for page in json.loads(gh('--paginate', '--slurp', path)) for item in page]
 
           matches = [item for item in pages(f'{endpoint}?per_page=100') if item['tag_name'] == tag]
           if len(matches) > 1:
@@ -252,29 +253,52 @@ jobs:
                   'Only install it if you independently trust that certificate. On Linux, make the AppImage executable. '
                   'Use `SHA256SUMS` to verify the package downloads.\n'
               )
-              gh('release', 'create', tag, '--repo', repo, '--draft', '--target', os.environ['GITHUB_SHA'],
-                 '--title', f'Hermes Desktop Light {tag}', '--notes', notes)
-              matches = [item for item in pages(f'{endpoint}?per_page=100') if item['tag_name'] == tag]
-              if len(matches) != 1 or not matches[0]['draft'] or marker not in (matches[0].get('body') or ''):
-                  raise RuntimeError('Could not verify the new draft release.')
-          release_id = matches[0]['id']
+              draft = json.loads(gh('--method', 'POST', endpoint, '-f', f'tag_name={tag}',
+                                    '-f', f'target_commitish={os.environ["GITHUB_SHA"]}',
+                                    '-f', f'name=Hermes Desktop Light {tag}', '-f', f'body={notes}',
+                                    '-F', 'draft=true', '-F', 'prerelease=false'))
+              print(f'Created draft release #{draft["id"]}.', flush=True)
+          else:
+              draft = matches[0]
+          release_id = draft['id']
+          release_path = f'{endpoint}/{release_id}'
+          draft = json.loads(gh(release_path))
+          if draft.get('tag_name') != tag or not draft.get('draft') or marker not in (draft.get('body') or ''):
+              raise RuntimeError(f'Release #{release_id} is not the expected managed draft for {tag}; no assets uploaded.')
           files = sorted(Path('release-assets').iterdir())
           if len(files) != 4:
               raise RuntimeError('Expected four staged release files.')
-          gh('release', 'upload', tag, *(str(path) for path in files), '--repo', repo, '--clobber')
-
           expected = {}
           for path in files:
               with path.open('rb') as file:
                   expected[path.name] = ('sha256:' + hashlib.file_digest(file, 'sha256').hexdigest(), path.stat().st_size)
+          existing = pages(f'{release_path}/assets?per_page=100')
+          if any(asset['name'] not in expected for asset in existing):
+              raise RuntimeError(f'Draft release #{release_id} has unexpected assets; leaving it unchanged.')
+          by_name = {asset['name']: asset for asset in existing}
+          for path in files:
+              asset = by_name.get(path.name)
+              if asset:
+                  if asset['state'] == 'uploaded' and (asset.get('digest'), asset['size']) == expected[path.name]:
+                      continue
+                  gh('--method', 'DELETE', f'{endpoint}/assets/{asset["id"]}')
+              url = f'https://uploads.github.com/{release_path}/assets?' + urlencode({'name': path.name})
+              uploaded = json.loads(subprocess.check_output([
+                  'curl', '--silent', '--show-error', '--fail-with-body', '--max-time', '240',
+                  '--header', '@-', '--header', 'Content-Type: application/octet-stream',
+                  '--data-binary', f'@{path}', url,
+              ], input=f'Authorization: Bearer {os.environ["GH_TOKEN"]}\n', text=True))
+              if uploaded.get('name') != path.name or uploaded.get('state') != 'uploaded':
+                  raise RuntimeError(f'Upload was not confirmed for {path.name}.')
+
           def verify_assets():
-              assets = pages(f'{endpoint}/{release_id}/assets?per_page=100')
+              assets = pages(f'{release_path}/assets?per_page=100')
               actual = {asset['name']: (asset.get('digest'), asset['size']) for asset in assets if asset['state'] == 'uploaded'}
               if len(assets) != len(expected) or actual != expected:
                   raise RuntimeError('GitHub release assets did not match the staged files.')
           verify_assets()
-          gh('api', '--method', 'PATCH', f'{endpoint}/{release_id}', '-F', 'draft=false', '-F', 'prerelease=false')
-          published = json.loads(gh('api', f'{endpoint}/{release_id}'))
+          gh('--method', 'PATCH', release_path, '-F', 'draft=false', '-F', 'prerelease=false')
+          published = json.loads(gh(release_path))
           if published['draft'] or published['prerelease'] or published['tag_name'] != tag:
               raise RuntimeError('Could not verify the published stable release.')
           verify_assets()
