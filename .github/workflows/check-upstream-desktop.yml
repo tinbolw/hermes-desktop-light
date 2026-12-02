@@ -116,6 +116,7 @@ jobs:
     needs: check
     if: needs.check.outputs.tag != ''
     uses: ./.github/workflows/build-windows-light.yml
+    secrets: inherit
     with:
       upstream_tag: ${{ needs.check.outputs.tag }}
       sign: true
