@@ -29,7 +29,7 @@ jobs:
       BASELINE_TAG: ${{ vars.HERMES_LIGHT_BASELINE || 'v0.23.5' }}
       DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     steps:
-      - name: Detect a stable Desktop tag without a published Light release
+      - name: Detect a stable Hermes Agent release without a published Light release
         id: detect
         shell: bash
         run: |
@@ -40,14 +40,12 @@ jobs:
           import time
           import urllib.error
           import urllib.request
-          import xml.etree.ElementTree as ET
-          from urllib.parse import urlsplit
+
 
           upstream = 'NousResearch/hermes-agent'
           repo = os.environ['GITHUB_REPOSITORY']
           api = 'https://api.github.com'
-          origin = 'https://hermes-assets.nousresearch.com'
-          feed = origin + '/releases/win32/stable/stable.appinstaller'
+
           tag_format = r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
 
           def version(tag):
@@ -83,30 +81,17 @@ jobs:
 
           baseline = os.environ['BASELINE_TAG']
           baseline_version = version(baseline)
-          latest = json.loads(fetch(f'{api}/repos/{upstream}/releases/latest'))['tag_name']
-          version(latest)
-          root = ET.fromstring(fetch(feed))
-          bundles = root.findall('./{*}MainBundle')
-          if len(bundles) != 1 or bundles[0].get('Name') != 'NousResearch.HermesBundled':
-              raise ValueError('Stable Windows feed does not contain the expected Hermes Desktop bundle.')
-          bundle = urlsplit(bundles[0].attrib['Uri'])
-          match = re.fullmatch(
-              r'/releases/tag/(?:rc\.[1-9][0-9]*-)?(' + tag_format + r')/HermesBundled-[0-9.]+-win\.msixbundle',
-              bundle.path,
-          )
-          if bundle.scheme != 'https' or bundle.netloc != urlsplit(origin).netloc or not match:
-              raise ValueError('Stable Windows bundle URL does not contain a recognized upstream release tag.')
-          tag = match.group(1)
-          summary(f'- Official Windows Desktop stable feed: **{tag}**\n'
-                  f'- Latest upstream GitHub release: **{latest}**\n'
+          release = json.loads(fetch(f'{api}/repos/{upstream}/releases/latest'))
+          tag = release['tag_name']
+          if release.get('draft') is not False or release.get('prerelease') is not False:
+              raise ValueError(f'{tag} is not a public stable release.')
+          tag_version = version(tag)
+          summary(f'- Latest stable Hermes Agent GitHub release: **{tag}**\n'
                   f'- Hermes Light baseline: **{baseline}**')
 
-          if version(tag) <= baseline_version:
-              summary('No Desktop update newer than the baseline.')
+          if tag_version <= baseline_version:
+              summary('No upstream stable release newer than the baseline.')
               raise SystemExit(0)
-          release = json.loads(fetch(f'{api}/repos/{upstream}/releases/tags/{tag}'))
-          if release.get('tag_name') != tag or release.get('draft') or release.get('prerelease'):
-              raise ValueError(f'{tag} is not a public stable release.')
 
           try:
               existing = json.loads(fetch(f'{api}/repos/{repo}/releases/tags/{tag}', authenticated=True))
