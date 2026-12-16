@@ -314,3 +314,12 @@ jobs:
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               print(f'Published [Hermes Desktop Light {tag}]({published["html_url"]}).', file=summary)
           PY
+
+  sync-nix:
+    name: Sync Nix pin after publishing
+    needs: [check, publish]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/sync-nix-release.yml
+    with:
+      release_tag: ${{ needs.check.outputs.tag }}

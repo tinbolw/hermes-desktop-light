@@ -57,9 +57,27 @@ Never commit the `.pfx`, its Base64 representation, or its password. Keep the sa
 
 ## Upstream release checks
 
-The [release check](https://github.com/tinbolw/hermes-desktop-light/actions/workflows/check-upstream-desktop.yml) runs daily at **16:23 UTC**. It checks the official Windows Desktop stable feed, which can differ from the newest upstream GitHub release. It opens at most one issue per Desktop tag newer than the baseline, with links to both build workflows. It doesn't run builds or sign packages.
+The [release workflow](https://github.com/tinbolw/hermes-desktop-light/actions/workflows/check-upstream-desktop.yml) runs daily at **16:23 UTC**. It checks the latest stable Hermes Agent GitHub release and, if it is newer than the baseline and not already published here, builds both platforms and publishes the signed Windows MSIX and Linux AppImage.
 
 A manual run defaults to **Dry run**. Set the repository Actions variable `HERMES_LIGHT_BASELINE` to the stable tag you're already using if you want to override the `v0.23.5` baseline.
+
+## Install with Nix and Home Manager
+
+The `x86_64-linux` flake package wraps the published AppImage and includes its icon and app-menu entry. It does not need `binfmt` or a separate handwritten launcher. Once this flake is on `main`, add it to your configuration's inputs:
+
+```nix
+inputs.hermes-light.url = "github:tinbolw/hermes-desktop-light/main";
+# Optional: share your existing nixpkgs input.
+# inputs.hermes-light.inputs.nixpkgs.follows = "nixpkgs";
+```
+
+Use `inputs.hermes-light.packages.x86_64-linux.default` in `home.packages` (with `inputs` in scope). Remove any old manual or Home Manager Hermes Light launcher to avoid duplicate menu entries.
+
+The release workflow calls [Nix sync](.github/workflows/sync-nix-release.yml) after publishing, using the exact release tag. There is no separate sync timer. To catch up an existing release or retry a failed sync without rebuilding, run **Sync Nix package to a Light release** manually on `main`; manual runs use this repository's latest published stable release. Sync verifies the AppImage against its GitHub asset digest and commits only `release.json`. It won't move the pin backward or accept changed bytes under an already-pinned tag. Repository rules must allow the Actions token to push that manifest commit to `main`.
+
+On your NixOS configuration, run `nix flake update hermes-light` and apply your usual Home Manager or NixOS switch. The machine won't install an update until you update your lock file and apply the configuration.
+
+When adding the flake to this repo for the first time, stage the new files, run `nix flake lock` and `nix build .#default`, then commit the generated `flake.lock` along with the setup.
 
 ## AI disclosure
 

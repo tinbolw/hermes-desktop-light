@@ -1,0 +1,45 @@
+name: Sync Nix package to a Light release
+
+on:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: 'Exact published Light release tag'
+        type: string
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hermes-light-nix-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+      - name: Verify the published Linux asset and update its pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: python3 scripts/sync-nix-release.py
+      - name: Commit only the manifest
+        run: |
+          if git diff --quiet -- release.json; then
+            echo 'Nix package is already up to date.'
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- release.json
+          git commit -m 'Update Hermes Light AppImage pin'
+          git push origin HEAD:refs/heads/main
+          git fetch --no-tags origin main
+          git diff --exit-code FETCH_HEAD HEAD -- release.json
