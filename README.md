@@ -1,5 +1,8 @@
 # Hermes Desktop Light
 
+> [!WARNING]
+> This was entirely vibe-coded. Use at your own risk.
+
 Unofficial GitHub Actions builds of the **remote-only** Hermes Desktop client for **Windows x64** and **Linux x64**. Connect to an existing [Hermes Agent](https://github.com/NousResearch/hermes-agent) gateway without installing the local agent on your computer.
 
 Light keeps the Electron desktop UI, but leaves out the bundled agent, Python dependencies, standalone Node.js tooling, and other tools used by the local backend. It cannot start its own Hermes backend. These workflows build directly from a selected upstream release tag; this repo doesn't fork or patch Hermes source.
@@ -78,10 +81,6 @@ The release workflow calls [Nix sync](.github/workflows/sync-nix-release.yml) af
 On your NixOS configuration, run `nix flake update hermes-light` and apply your usual Home Manager or NixOS switch. The machine won't install an update until you update your lock file and apply the configuration.
 
 When adding the flake to this repo for the first time, stage the new files, run `nix flake lock` and `nix build .#default`, then commit the generated `flake.lock` along with the setup.
-
-## AI disclosure
-
-This README and the GitHub Actions workflows were drafted with AI assistance. Review the workflows and verify the artifacts before using them, especially before trusting a signing certificate or giving CI access to a private key.
 
 ## Upstream
 
